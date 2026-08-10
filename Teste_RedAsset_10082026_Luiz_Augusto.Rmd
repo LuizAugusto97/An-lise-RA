@@ -1,0 +1,857 @@
+---
+title: "Teste Red Asset - Luiz Augusto de Almeida de Paiva"
+output:
+  html_document: default
+  pdf_document: default
+date: "2026-08-08"
+---
+
+## Importando bibliotecas
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+#Bibliotecas
+
+library(tidyverse)
+library(sqldf)
+library(ggplot2)
+library(dplyr)
+library(scales)
+library(plotly)
+library(lubridate)
+```
+
+## Importando Dados
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+
+# Importando dados
+setwd("C:/Users/guto/Desktop/Teste Vaga RedAsset")
+list.files()
+
+dados <- read_tsv("BASE_TITULOS.txt",
+                  col_names = T,
+                  locale =locale(decimal_mark = ",", grouping_mark = "."))
+
+# Criando variável de dias de atraso
+dados <- dados %>%
+  mutate(
+    # 1. Garante que as colunas estejam no formato correto de Data
+    DATA_VENCIMENTO = dmy(VENCIMENTO),
+    DATA_LIQUIDACAO = dmy(DATA_PAGAMENTO), # ou DATA_PAGAMENTO
+    
+    # 2. Calcula os dias em atraso
+    DIAS_ATRASO = case_when(
+      # Cenário A: Título foi pago -> Data de Liquidação - Data de Vencimento
+      !is.na(DATA_LIQUIDACAO) ~ as.integer(DATA_LIQUIDACAO - DATA_VENCIMENTO),
+      
+      # Cenário B: Título está em aberto/atraso -> Data de Hoje (Sys.Date()) - Data de Vencimento
+      STATUS_LIQ_TITULO == 'ATRASO' ~ as.integer(Sys.Date() - DATA_VENCIMENTO),
+      
+      # Cenário C: Demais casos (Pago em dia ou a vencer) -> 0 dias de atraso
+      TRUE ~ 0
+    ),
+    
+    # 3. Trava de segurança: impede valores negativos (pagamentos antecipados viram 0)
+    DIAS_ATRASO = pmax(0, DIAS_ATRASO)  )
+
+
+```
+
+## Check Import
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+# Checando se o import foi feito da maneira correta.
+head(dados)
+
+### Tudo certo, mesma quantidade de variáveis e linhas da base, e os dados fazem sentido.
+### Formatação das colunas está OK
+
+
+
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+# Checando dados faltantes
+
+sum(is.na(dados))
+### 244 valoroes faltantes na base importada no R
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+# Verficando variáveis com dados faltantes
+data.frame(
+  coluna = names(colSums(is.na(dados))),
+  qtd_na = unname(colSums(is.na(dados)))
+) |> 
+  filter(qtd_na > 0)
+
+### 242 observações faltantes na variável "ESTADO_SACADO" e 2 observações faltantes na variável "TAXA__MENSAL"
+```
+
+- 244 valores faltantes na base toda:
+
+  - 242 valores faltantes na variável "ESTADO_SACADO".
+
+  - 2 valores faltantes na variável "TAXA_MENSAL".
+
+Foi realizado o check na base de dados e o erro não foi gerado no momento da importação. A base realmente veio com dados 244 observações faltantes.
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+# Verificando posição dos valores faltantes e fazendo check em algumas observações para verificar se foi erro de importação:
+
+faltantes = which(is.na(dados), arr.ind = TRUE)
+faltantes[sample(1:nrow(faltantes),10),]
+
+### Pela amostra de dados faltantes checados na base, não foi erro de importação. A base realmente veio com dados 244 observações faltantes.
+```
+
+# Análises
+
+## 1) Geral
+
+### 1.1) Região
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+# Concentração Geográfica (ESTADO_SACADO)
+# 1. Agrupamento por Estado (tratando os valores faltantes NAs como "Não Informado")
+analise_geo <- dados %>%
+  mutate(ESTADO_SACADO = ifelse(is.na(ESTADO_SACADO), "Não Informado", ESTADO_SACADO)) %>%
+  group_by(ESTADO_SACADO) %>%
+  summarise(
+    Qtd_Operacoes = n(),
+    Volume_Total = sum(VALOR_REAL, na.rm = TRUE),
+    Valor_Desagio = sum(VALOR_DESAGIO, na.rm = TRUE),
+    Valor_Atraso = sum(ifelse(STATUS_LIQ_TITULO == 'ATRASO', VALOR_REAL, 0), na.rm = TRUE),
+    Taxa_Inadimplencia = (Valor_Atraso / Volume_Total) * 100,
+    Taxa_Desagio_Percent = (Valor_Desagio / Volume_Total) * 100,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Pct_Carteira = (Volume_Total / sum(Volume_Total)) * 100
+  ) %>%
+  arrange(desc(Volume_Total))
+
+# 2. Cálculo do fator de escala para o eixo secundário (Taxa de Deságio vs Volume em Milhões)
+max_vol <- max(analise_geo$Volume_Total / 1e6, na.rm = TRUE)
+max_desagio <- max(analise_geo$Taxa_Desagio_Percent, na.rm = TRUE)
+fator_escala <- ifelse(max_desagio > 0, max_vol / max_desagio, 1)
+
+# 3. Construção do Gráfico de Barras com a Linha de Taxa de Deságio
+graf_geo <- ggplot(analise_geo, aes(x = reorder(ESTADO_SACADO, -Volume_Total))) +
+  
+  # Barras do Volume Total (R$ mi) com cor fixa
+  geom_col(
+    aes(
+      y = Volume_Total / 1e6,
+      text = paste0(
+        "<b>Estado (UF): </b>", ESTADO_SACADO, "<br>",
+        "<b>Volume Operado: </b>R$ ", round(Volume_Total / 1e6, 2), " mi<br>",
+        "<b>% da Carteira: </b>", round(Pct_Carteira, 2), "%<br>",
+        "<b>Qtd Operações: </b>", Qtd_Operacoes, "<br>",
+        "<b>Taxa Média Deságio: </b>", round(Taxa_Desagio_Percent, 2), "%<br>",
+        "<b>Taxa de Atraso: </b>", round(Taxa_Inadimplencia, 2), "%<br>",
+        "<b>Volume em Atraso: </b>R$ ", round(Valor_Atraso / 1e6, 2), " mi"
+      )
+    ),
+    fill = "steelblue",
+    width = 0.7,
+    alpha = 0.85
+  ) +
+  
+  # Linha e pontos da Taxa Média de Deságio (escalada para o eixo primário)
+  geom_line(
+    aes(y = Taxa_Desagio_Percent * fator_escala, group = 1),
+    color = "darkorange",
+    linewidth = 1.2
+  ) +
+  geom_point(
+    aes(
+      y = Taxa_Desagio_Percent * fator_escala,
+      text = paste0(
+        "<b>Estado (UF): </b>", ESTADO_SACADO, "<br>",
+        "<b>Taxa Média Deságio: </b>", round(Taxa_Desagio_Percent, 2), "%"
+      )
+    ),
+    color = "darkorange",
+    size = 2.5
+  ) +
+  
+  # Formatação e escalas (com eixo secundário para o deságio)
+  scale_y_continuous(
+    name = "Volume Operado (R$ mi)",
+    labels = function(x) paste0("R$ ", x, " mi"),
+    expand = expansion(mult = c(0, 0.1)),
+    sec.axis = sec_axis(~ . / fator_escala, name = "Taxa Média Deságio (%)", labels = function(x) paste0(x, "%"))
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 9, color = "black"),
+    panel.grid.major.x = element_blank(),
+    axis.title.y.right = element_text(color = "darkorange", face = "bold"),
+    axis.text.y.right = element_text(color = "darkorange")
+  ) +
+  labs(
+    title = "Concentração Geográfica: Volume Operado vs. Taxa Média de Deságio por UF",
+    x = "Estado (UF)"
+  )
+
+# 4. Conversão para gráfico interativo via Plotly
+graf_geo_interativo <- ggplotly(graf_geo, tooltip = "text")
+
+# Exibe o gráfico interativo
+graf_geo_interativo
+```
+
+A análise revela uma forte concentração do volume operado no estado de São Paulo, que representa **41,78%(R\$ 25,31 milhões )** da carteira total.
+
+Para refinar essa leitura estratégica, é fundamental aprofundar o entendimento sobre o modelo de negócio em cada praça. Esse cruzamento permite verificar quais produtos e fatores de risco estão mais associados à distribuição regional, distinguindo se a concentração reflete apenas a dinâmica econômica do estado ou se esconde algum viés de risco. Compreender esses fatores é o caminho para identificar novas oportunidades de expansão rentável fora do eixo paulista.
+
+## 1.2) Tempo Atraso
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+# 1. Filtra os atrasos, cria as Faixas de Aging e Agrupa
+aging_resumo <- dados %>%
+  filter(STATUS_LIQ_TITULO == 'ATRASO' | DIAS_ATRASO > 0) %>%
+  mutate(
+    Faixa_Atraso = case_when(
+      DIAS_ATRASO <= 1 ~ "1. 01 dia",
+      DIAS_ATRASO <= 2 ~ "2. 02 dias",
+      DIAS_ATRASO <= 3 ~ "3. 03 dias",
+      DIAS_ATRASO <= 4 ~ "4. 04 dias",
+      DIAS_ATRASO <= 5 ~ "5. 05 dias",
+      DIAS_ATRASO <= 10 ~ "6. 6 a 10 dias",
+      TRUE              ~ "7. Acima de 10 dias"
+    ),
+    Faixa_Atraso = factor(Faixa_Atraso, levels = c(
+      "1. 01 dia",
+      "2. 02 dias",
+      "3. 03 dias",
+      "4. 04 dias",
+      "5. 05 dias",
+      "6. 6 a 10 dias",
+      "7. Acima de 10 dias"
+    ))
+  ) %>%
+  group_by(Faixa_Atraso) %>%
+  summarise(
+    Valor_Total = sum(VALOR_REAL, na.rm = TRUE),
+    Qtd_Titulos = n(),
+    Qtd_Sacados = n_distinct(SACADO),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Pct_Valor = Valor_Total / sum(Valor_Total)
+  )
+
+# 2. Constrói o Gráfico de Barras com Gradiente de Risco
+graf_aging <- ggplot(aging_resumo, aes(x = Faixa_Atraso, y = Valor_Total / 1000000, fill = Faixa_Atraso)) +
+  geom_col(
+    aes(
+      text = paste0(
+        "<b>Faixa: </b>", Faixa_Atraso, "<br>",
+        "<b>Volume Vencido: </b>R$ ", round(Valor_Total / 1000000, 2), " mi<br>",
+        "<b>% do Total Vencido: </b>", round(Pct_Valor * 100, 1), "%<br>",
+        "<b>Qtd Títulos: </b>", Qtd_Titulos, "<br>",
+        "<b>Qtd Sacados: </b>", Qtd_Sacados
+      )
+    ),
+    width = 0.65
+  ) +
+  
+  # Rótulo fixo com o valor em R$ mi em cima de cada barra
+  geom_text(
+    aes(label = paste0("R$ ", round(Valor_Total / 1000000, 1), " mi\n(", round(Pct_Valor * 100, 0), "%)")),
+    vjust = -0.3,
+    size = 3.5,
+    fontface = "bold"
+  ) +
+  
+  # Paleta semiótica de risco corrigida
+  scale_fill_manual(values = c(
+    "1. 01 dia"       = "#F1C40F", # Amarelo (Atenção leve)
+    "2. 02 dias"      = "#E67E22", # Laranja (Atenção alta)
+    "3. 03 dias"      = "#E74C3C", # Vermelho (Crítico)
+    "4. 04 dias"      = "#C0392B", # Vermelho Escuro (Risco alto)
+    "5. 05 dias"      = "#7B241C", # Vinho (Perda / Pré-Judicial)
+    "6. 6 a 10 dias"  = "#7B241C", # Vinho (Perda / Pré-Judicial)
+    "7. Acima de 10 dias" = "#7B241C"  # Corrigido o nome da chave aqui
+  )) +
+  
+  # Margem superior para não cortar os rótulos
+  scale_y_continuous(
+    labels = function(x) paste0("R$ ", x, " mi"),
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    legend.position = "none", 
+    panel.grid.major.x = element_blank(),
+    axis.text.x = element_text(face = "bold", size = 10, color = "black")
+  ) +
+  labs(
+    title = " Volume em Atraso por Faixa de Dias",
+    x = "Faixa de Atraso (Dias Decorridos)",
+    y = "Volume em Atraso (R$ mi)"
+  )
+
+# 3. Exibe a versão interativa no Plotly
+ggplotly(graf_aging, tooltip = "text")
+```
+
+Olhando para os dias de atraso, verificamos que todos os casos se encontram na faixa de até 5 dias. É importante ponderar que uma empresa voltada ao fomento de negócios — cuja principal premissa é proporcionar liquidez ágil às companhias —, inevitavelmente lida com impontualidades operacionais. Por esse motivo, reduzir ao máximo os prazos e precificar adequadamente os atrasos tornam-se ferramentas essenciais para a mitigação de custos e de perda de oportunidades. Cabe destacar que, apenas entre 1 e 3 dias de atraso, concentramos aproximadamente R\$ 13 milhões em volume vencido, reforçando a urgência de uma gestão ativa de cobrança de curto prazo.
+
+## 2) Tipo de Produto
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+library(sqldf)
+library(dplyr)
+library(ggplot2)
+library(plotly)
+
+# 1. Agrupamento via SQL (Com Taxa Média Ponderada pelo Volume)
+graf_tp_prod <- sqldf("
+  SELECT 
+    TIPO_PRODUTO,
+    COUNT(TIPO_PRODUTO) AS QTD,
+    SUM(VALOR_REAL) AS Valor_Real,
+    SUM(VALOR_DESAGIO) AS Valor_Deságio,
+    SUM(Taxa_Mensal * VALOR_REAL) / SUM(VALOR_REAL) AS Taxa_Media_Ponderada
+  FROM dados
+  GROUP BY 1
+")
+
+# 2. Formatação dos Rótulos e Tooltips
+graf_tp_prod <- graf_tp_prod %>%
+  mutate(
+    Rotulo_Valor_Real    = paste0(round(Valor_Real / 1000000, 1), " mi"),
+    Rotulo_Valor_Deságio = paste0(round(Valor_Deságio / 1000000, 1), " mi"),
+    Rotulo_Taxa          = paste0(round(Taxa_Media_Ponderada * 100, 2), "%"),
+    Pct_Desagio          = (Valor_Deságio / Valor_Real) * 100,
+    Ticket_Medio         = (Valor_Real / QTD) / 1000, # em R$ mil
+    
+    # Tooltip customizado para o Plotly
+    Texto_Tooltip = paste0(
+      "<b>Produto: </b>", TIPO_PRODUTO, "<br>",
+      
+      "<b>Volume Real: </b>R$ ", round(Valor_Real / 1e6, 2), " mi",
+      "( ",round(Valor_Real/sum(graf_tp_prod$Valor_Real),3)*100,"% )","<br>",
+      
+      "<b>Deságio: </b>R$ ", round(Valor_Deságio / 1e6, 2), " mi (",
+      round(Pct_Desagio, 2), "%)<br>",
+      
+      "<b>Taxa Média Ponderada: </b>", round(Taxa_Media_Ponderada * 100, 2), "%<br>",
+      "<b>Qtd Operações: </b>", QTD, "<br>",
+      
+      "<b>Ticket Médio: </b>R$ ", round(Ticket_Medio, 1), " k"
+    )
+  )
+
+# 3. Fator de escala dinâmico
+max_valor <- max(c(graf_tp_prod$Valor_Real, graf_tp_prod$Valor_Deságio), na.rm = TRUE)
+fator_escala <- max_valor / 0.10
+
+# 4. Construção do Gráfico no ggplot2
+graf1 <- ggplot(graf_tp_prod, aes(x = TIPO_PRODUTO, text = Texto_Tooltip)) +
+  
+  # Barra Valor Real + Rótulo na BASE
+  geom_col(
+    aes(y = Valor_Real, fill = "Valor Real(R$)"),
+    width = 0.35,
+    position = position_nudge(x = -0.2)
+  ) +
+  
+  geom_text(
+    aes(y = max_valor * 0.0015, label = Rotulo_Valor_Real),
+    position = position_nudge(x = -0.2),
+    size = 2.5,
+    fontface = "bold",
+    color = "black" 
+  ) +
+  
+  
+  # Barra Deságio + Rótulo na BASE
+  geom_col(
+    aes(y = Valor_Deságio, fill = "Valor Deságio(R$)"),
+    width = 0.35,
+    position = position_nudge(x = 0.2)
+  ) +
+  
+  geom_text(
+    aes(y = max_valor * 0.0015, label = Rotulo_Valor_Deságio), 
+    position = position_nudge(x = 0.2),
+    size = 2.5,
+    fontface = "bold",
+    color = "black"
+  ) +
+  
+  # Linha e Pontos da Taxa Ponderada + Rótulo ACIMA
+  geom_line(
+    aes(y = Taxa_Media_Ponderada * fator_escala, group = "Taxa Média Ponderada", color = "Taxa Média Ponderada"),
+    linewidth = 1
+  ) +
+  
+  geom_point(
+    aes(y = Taxa_Media_Ponderada * fator_escala, color = "Taxa Média Ponderada"),
+    size = 2.5
+  ) +
+  
+  geom_text(
+    aes(y = (Taxa_Media_Ponderada * fator_escala) * 1.3, label = Rotulo_Taxa), 
+    color = "darkred",
+    size = 2.5,
+    fontface = "bold"
+  ) +
+  
+  # Cores personalizadas
+  scale_fill_manual(
+    name = NULL,
+    values = c("Valor Real(R$)" = "steelblue", "Valor Deságio(R$)" = "orange")
+  ) +
+  
+  scale_color_manual(
+    name = NULL,
+    values = c("Taxa Média Ponderada" = "red")
+  ) +
+
+  
+  scale_y_sqrt(
+    expand = expansion(mult = c(0, 0.25)),
+    labels = function(x) paste0("R$ ", round(x / 1000000, 1), " mi")
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    axis.text.y = element_blank(),
+    axis.title.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Análise Financeira por Tipo de Produto",
+    x = ""
+  )
+
+# 5. Converte para versão Interativa
+graf1_interativo <- ggplotly(graf1, tooltip = "text")
+
+
+graf1_interativo
+```
+
+Olhando para o gráfico acima, é possível identificar que o Produto 1 é o principal responsável pelo volume de recursos destinados à compra de títulos. Além disso, quando analisado proporcionalmente, também apresenta um dos melhores resultados em relação ao deságio gerado sobre o valor das compras.
+
+Entre os demais produtos, o Produto 3 é o que mais se aproxima do desempenho do Produto 1, apresentando uma taxa de deságio de 5,25%. Esse resultado indica que, apesar de possuir um volume de compras inferior ao Produto 1, o Produto 3 apresenta uma relação de deságio relativamente elevada em comparação aos demais produtos.
+
+## 3) Cedentes
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+cedente01 <- sqldf("
+  SELECT 
+    CEDENTE,
+    COUNT(CEDENTE) AS QTD,
+    SUM(VALOR_REAL) AS Valor_Real,
+    SUM(VALOR_DESAGIO) AS Valor_Desagio,
+    AVG(LIMITE_CEDENTE) AS Limite_Cedente,
+    
+    -- Utilização do Limite (com tratamento para divisão por zero)
+    SUM(VALOR_REAL) / NULLIF(AVG(LIMITE_CEDENTE), 0) AS Uso_Percent_Limite,
+    
+    (SUM(VALOR_DESAGIO) / NULLIF(SUM(VALOR_REAL), 0)) AS Taxa_Desagio_Percent,
+    
+    -- Soma do Atraso usando Agregação Condicional (substitui o LEFT JOIN)
+    SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_REAL ELSE 0 END) AS Valor_Real_Atraso,
+    SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_DESAGIO ELSE 0 END) AS Valor_Deságio_Atraso,
+    
+    -- % de Inadimplência do Cedente (Atraso / Total Real)
+    (SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_REAL ELSE 0 END) / SUM(VALOR_REAL)) * 100 AS Percent_Valor_Atraso
+  FROM dados
+  GROUP BY 1
+")
+```
+
+### 3.1) Top 10 Maiores Cedentes
+
+```{r graf_interativo, echo=FALSE, fig.height=5.5, fig.width=9, message=FALSE, warning=FALSE}
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(plotly) # Pacote necessário para a interatividade
+
+# 1. Seleciona o Top 10 Cedentes e cria os textos customizados para o Hover
+top10_cedentes <- cedente01 %>%
+  slice_max(order_by = Valor_Real, n = 10) %>%
+  mutate(
+    Percent_Valor_Atraso = ifelse(is.na(Percent_Valor_Atraso), 0, Percent_Valor_Atraso),
+    Rotulo_Valor = paste0("R$ ", round(Valor_Real / 1e6, 1), " mi"),
+    
+    # Textos formatados que vão aparecer na janela ao passar o mouse
+    tooltip_barra = paste0(
+      "<b>Cedente: </b>", CEDENTE, "<br>",
+      "<b>Volume Operado: </b>R$ ", format(round(Valor_Real, 2), big.mark = ".", decimal.mark = ","), "<br>",
+      "<b>Resumo: </b>", Rotulo_Valor
+    ),
+    tooltip_linha = paste0(
+      "<b>Cedente: </b>", CEDENTE, "<br>",
+      "<b>Taxa Atraso: </b>", round(Percent_Valor_Atraso, 2), "%"
+    )
+  )
+
+max_valor <- max(top10_cedentes$Valor_Real, na.rm = TRUE)
+max_taxa  <- max(top10_cedentes$Percent_Valor_Atraso / 100, na.rm = TRUE)
+if (is.na(max_taxa) || max_taxa == 0) max_taxa <- 0.01 
+fator_escala <- max_valor / max_taxa 
+
+# 2. Construção do Gráfico Base
+graf2.1 <- ggplot(top10_cedentes, aes(x = reorder(CEDENTE, -Valor_Real))) +
+  
+  # BARRAS: Volume Operado (mapeia o tooltip da barra)
+  geom_col(
+    aes(y = Valor_Real, text = tooltip_barra), 
+    fill = "steelblue", 
+    width = 0.7
+  ) +
+  
+  # LINHA E PONTOS: Taxa de Inadimplência (mapeia o tooltip da linha)
+  geom_line(
+    aes(y = (Percent_Valor_Atraso / 100) * fator_escala, group = 1), 
+    color = "firebrick", 
+    linewidth = 1
+  ) +
+  geom_point(
+    aes(y = (Percent_Valor_Atraso / 100) * fator_escala, text = tooltip_linha), 
+    color = "firebrick", 
+    size = 3
+  ) +
+  
+  # ESCALAS E TEMAS
+  scale_y_continuous(
+    name = "Volume Operado (R$)",
+    labels = label_number(scale = 1/1e6, suffix = " mi", prefix = "R$ "),
+    limits = c(0, max_valor * 1.25),
+    sec.axis = sec_axis(
+      trans = ~ . / fator_escala,
+      name = "Taxa atraso (%)",
+      labels = label_percent(accuracy = 1)
+    )
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 9, color = "black"),
+    axis.title.y = element_text(color = "steelblue", face = "bold"),
+    axis.title.y.right = element_text(color = "firebrick", face = "bold"),
+    panel.grid.major.x = element_blank(),
+    axis.title.x = element_blank()
+  ) +
+  labs(
+    title = "Top 10 Cedentes: Volume Operado (R$) e Atraso (%)"
+  )
+
+# 3. Converte o gráfico estático para INTERATIVO
+graf2.1_interativo <- ggplotly(graf2.1, tooltip = "text")
+
+# 4. Exibe o gráfico interativo
+graf2.1_interativo
+
+```
+
+Olhando para os 10 maiores cedentes da carteira, é possível verificar que os Cedentes 1 e 3 destoam dos demais por apresentarem um percentual de atraso baixo, mesmo com um volume operado significativamente superior. Isto sugere que os limites para esses dois cedentes possam ser flexibilizados, visando aumentar a retenção de receita de deságio.
+
+### 3.2) Utilização do limite
+
+```{r echo=FALSE}
+graf2.2 <- top10_cedentes %>%
+  mutate(
+    Rotulo_Uso = paste0(round(Uso_Percent_Limite * 100, 1), "%")
+  ) %>%
+  ggplot(aes(x = reorder(CEDENTE, Uso_Percent_Limite), y = Uso_Percent_Limite)) +
+  geom_col(fill = "darkseagreen4", width = 0.6) +
+  geom_text(aes(label = Rotulo_Uso), hjust = -0.1, size = 3.5) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red", linewidth = 0.8) +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    panel.grid.major.y = element_blank(),
+    axis.title = element_blank()
+  ) +
+  labs(
+    title = "Utilização do Limite de Crédito por Cedente",
+    subtitle = "Linha tracejada representa 100% do limite aprovado"
+  )
+
+graf2.2
+
+```
+
+Complementando o insight gerado anteriormente, é possível observar que os cedentes com taxa de atraso baixa têm uma utilização de limite mais elevada, de forma bastante flexibilizada.
+
+O principal ponto de atenção fica para o Cedente 13, que opera um volume alto, apresenta uma taxa de atraso de aproximadamente 33% e já utiliza 77,5% do limite de que dispõe, o que compromete a previsibilidade do fluxo de recebimentos.
+
+### 3.3) Risco x Retorno
+
+```{r echo=FALSE}
+# 1. Criação do gráfico base com ggplot2
+graf2.3 <- cedente01 %>%
+  filter(Valor_Real > 50000) %>% # Filtra cedentes com relevância financeira
+  ggplot(aes(
+    x = Taxa_Desagio_Percent * 100, 
+    y = Percent_Valor_Atraso, 
+    size = Valor_Real / 1000000,
+    # Define o texto personalizado que aparecerá ao passar o mouse
+    text = paste0(
+      "<b>Cedente: </b>", CEDENTE, "<br>",
+      "<b>Volume: </b>R$ ", round(Valor_Real / 1000000, 2), " mi<br>",
+      "<b>Taxa Média: </b>", round(Taxa_Desagio_Percent * 100, 2), "%<br>",
+      "<b>Atraso(%): </b>", round(Percent_Valor_Atraso, 2), "%","<br>",
+      "<b>Limite: </b>R$ ", round(Limite_Cedente / 1000000, 2)," mi"
+    )
+  )) +
+  geom_point(alpha = 0.6, color = "firebrick") +
+  scale_size_continuous(name = "Volume (R$ mi)") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    legend.position = "bottom"
+  ) +
+  labs(
+    title = "Matriz Risco x Retorno por Cedente",
+    x = "Taxa Média Mensal (%)",
+    y = "Atraso (%)"
+  )
+
+# 2. Conversão para gráfico interativo via Plotly
+graf2.3_interativo <- ggplotly(graf2.3, tooltip = "text")
+
+# Exibe o gráfico interativo
+graf2.3_interativo
+```
+
+## 4) Sacado
+
+### 4.1) Top 15 Sacados
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+
+sacado01 <- sqldf("
+  SELECT 
+    SACADO,
+    COUNT(SACADO) AS QTD,
+    SUM(VALOR_REAL) AS Valor_Real,
+    SUM(VALOR_DESAGIO) AS Valor_Desagio,
+    AVG(LIMITE_CEDENTE) AS Limite_Sacado,
+    
+    (SUM(VALOR_DESAGIO) / NULLIF(SUM(VALOR_REAL), 0)) AS Taxa_Desagio_Percent,
+    
+    -- Soma do Atraso usando Agregação Condicional (substitui o LEFT JOIN)
+    SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_REAL ELSE 0 END) AS Valor_Real_Atraso,
+    SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_DESAGIO ELSE 0 END) AS Valor_Deságio_Atraso,
+    
+    -- % de Inadimplência do Sacado (Atraso / Total Real)
+    (SUM(CASE WHEN STATUS_LIQ_TITULO = 'ATRASO' THEN VALOR_REAL ELSE 0 END) / SUM(VALOR_REAL)) * 100 AS Percent_Valor_Atraso
+  FROM dados
+  GROUP BY 1
+")
+```
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+
+# 1. Prepara dados para Top 15 Sacados
+total_carteira <- sum(sacado01$Valor_Real, na.rm = TRUE)
+
+pareto_sacados <- sacado01 %>%
+  arrange(desc(Valor_Real)) %>%
+  slice_head(n = 15) %>%
+  mutate(
+    Pct_Individual = Valor_Real / total_carteira
+  )
+
+# 2. Define os limites e o fator de escala entre Volume (R$ mi) e Inadimplência (%)
+max_vol_mi <- max(pareto_sacados$Valor_Real / 1000000, na.rm = TRUE)
+max_inad   <- max(pareto_sacados$Percent_Valor_Atraso, na.rm = TRUE)
+
+# Trava de segurança caso a inadimplência máxima seja 0%
+if (is.na(max_inad) || max_inad == 0) max_inad <- 10 
+
+fator_escala <- max_vol_mi / max_inad
+
+# 3. Constrói o gráfico com a linha de Inadimplência
+graf_pareto <- ggplot(pareto_sacados, aes(x = reorder(SACADO, -Valor_Real))) +
+  
+  # BARRAS: Volume Devido por Sacado (R$ mi)
+  geom_col(
+    aes(
+      y = Valor_Real / 1000000,
+      text = paste0(
+        "<b>Sacado: </b>", SACADO, "<br>",
+        "<b>Volume: </b>R$ ", round(Valor_Real / 1000000, 2), " mi<br>",
+        "<b>% da Carteira: </b>", round(Pct_Individual * 100, 2), "%<br>",
+        "<b>Quantidade de Operações: </b>", QTD, " (", round((QTD / sum(sacado01$QTD)) * 100, 1), "%)"
+      )
+    ), 
+    fill = "steelblue", 
+    width = 0.6
+  ) +
+  
+  # LINHA E PONTOS: % de Inadimplência por Sacado
+  geom_line(
+    aes(y = Percent_Valor_Atraso * fator_escala, group = 1), 
+    color = "firebrick", 
+    linewidth = 1
+  ) +
+  geom_point(
+    aes(
+      y = Percent_Valor_Atraso * fator_escala,
+      text = paste0(
+        "<b>Sacado: </b>", SACADO, "<br>",
+        "<b>Inadimplência: </b>", round(Percent_Valor_Atraso, 2), "%<br>",
+        "<b>Valor em Atraso: </b>R$ ", round(Valor_Real_Atraso / 1000000, 2), " mi"
+      )
+    ), 
+    color = "firebrick", 
+    size = 2.5
+  ) +
+  
+  # ESCALAS E EIXOS DUAIS
+  scale_y_continuous(
+    name = "Volume Devido (R$ mi)",
+    limits = c(0, max_vol_mi * 1.15),
+    sec.axis = sec_axis(
+      trans = ~ . / fator_escala, 
+      name = "Inadimplência (%)", 
+      labels = function(x) paste0(round(x, 1), "%")
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+    axis.title.y = element_text(color = "steelblue", face = "bold"),
+    axis.title.y.right = element_text(color = "firebrick", face = "bold"),
+    panel.grid.major.x = element_blank()
+  ) +
+  labs(
+    title = "Top 15 Sacados: Volume Devido vs. Inadimplência (%)",
+    x = ""
+  )
+
+# 4. Converte para Gráfico Interativo do Plotly
+graf_pareto_interativo <- ggplotly(graf_pareto, tooltip = "text")
+
+# Exibe o gráfico
+graf_pareto_interativo
+```
+
+Na análise por sacado, destacam-se 4 grandes participantes: os Sacados 181, 657, 612 e 2. Estes são os que têm maior capacidade de gerar impactos imediatos na carteira. Por isso, devemos acompanhar de perto o comportamento desses *players*, atentando-nos aos fatores determinantes de risco e à previsibilidade de pagamento. Neste último ponto, nota-se que o Sacado 2 apresenta mais de 50% dos seus valores em atraso, o que compromete a aprovação de novas operações.
+
+## 4.2) Risco por Sacado
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+
+# 1. Filtra os Top 100 sacados com maior Volume (Valor_Real)
+sacado_top100 <- sacado01 %>%
+  slice_max(order_by = Valor_Real, n = 100)
+
+# 2. Recalcula as medianas para os quadrantes considerando apenas o Top 100
+mediana_vol <- median(sacado_top100$Valor_Real, na.rm = TRUE) / 1000000
+mediana_qtd <- median(sacado_top100$QTD, na.rm = TRUE)
+
+# 3. Plota o gráfico com a base filtrada
+graf_dispersion <- ggplot(sacado_top100, aes(x = Valor_Real / 1000000, y = QTD)) +
+  geom_point(
+    aes(
+      text = paste0(
+        "<b>Sacado: </b>", SACADO, "<br>",
+        "<b>Volume: </b>R$ ", round(Valor_Real / 1000000, 2), " mi<br>",
+        "<b>Qtd Operações: </b>", QTD, "<br>",
+        "<b>Ticket Médio: </b>R$ ", round((Valor_Real / QTD) / 1000, 1), " mil"
+      )
+    ),
+    color = "steelblue", alpha = 0.7, size = 3
+  ) +
+  # Linhas divisórias ajustadas para os novos eixos
+  geom_vline(xintercept = mediana_vol, linetype = "dashed", color = "gray50") + 
+  geom_hline(yintercept = mediana_qtd, linetype = "dashed", color = "gray50") + 
+  
+  # Escala linear no Eixo X (Volume)
+  scale_x_continuous(labels = function(x) paste0("R$ ", x, " mi")) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13)
+  ) +
+  labs(
+    title = "Matriz de Risco: Frequência vs. Volume (Top 100 Sacados)",
+    x = "Volume Devido (R$ mi)",
+    y = "Quantidade de Operações"
+  )
+
+# Renderiza a versão interativa
+ggplotly(graf_dispersion, tooltip = "text")
+```
+
+Olhando para os 100 maiores sacados em termos de valores de títulos emitidos, identificamos que o Sacado 181 apresenta uma relação direta entre a quantidade de emissões e o volume de emissão, com um ticket médio de R\$ 22 mil. O ponto de atenção recai sobre os Sacados 2, 612 e 657, pois concentram grandes volumes em poucas operações, elevando o risco de concentração, o que pode trazer um impacto severo para a carteira. Como visto anteriormente, o Sacado 2 apresentou mais de 50% de atraso em relação aos valores devidos, o que pode ser explicado justamente pela falta de pulverização de suas operações.
+
+## 5) Ticket Médio
+
+```{r echo=FALSE, message=FALSE, warning=FALSE, paged.print=FALSE}
+
+# 1. Cria a coluna de Ticket Médio (em R$ mil) e categoriza em Faixas
+sacado_faixas <- dados %>%
+  mutate(
+    Ticket_Medio_Mil = (VALOR_REAL / 1000),
+    Faixa_Ticket = case_when(
+      Ticket_Medio_Mil <= 10  ~ "Até R$ 10k",
+      Ticket_Medio_Mil <= 50  ~ "R$ 10k a R$ 50k",
+      Ticket_Medio_Mil <= 100 ~ "R$ 50k a R$ 100k",
+      Ticket_Medio_Mil <= 500 ~ "R$ 100k a R$ 500k",
+      TRUE                   ~ "Acima de R$ 500k"
+    ),
+    # Garante a ordem correta no gráfico (do menor para o maior)
+    Faixa_Ticket = factor(
+      Faixa_Ticket,
+      levels = c(
+        "Até R$ 10k",
+        "R$ 10k a R$ 50k",
+        "R$ 50k a R$ 100k",
+        "R$ 100k a R$ 500k",
+        "Acima de R$ 500k"
+      )
+    )
+  ) %>%
+  count(Faixa_Ticket)
+
+# 2. Plotagem do Gráfico com Barras Verticais
+ggplot(sacado_faixas, aes(x = Faixa_Ticket, y = n)) +
+  geom_col(fill = "steelblue", width = 0.6) +
+  geom_text(
+    aes(label = paste0(n, " Operações ")), 
+    vjust = -0.5, 
+    size = 3.5, 
+    fontface = "bold"
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) + 
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    panel.grid.major.x = element_blank(),
+    axis.text.x = element_text(angle = 30, hjust = 1, color = "black") 
+  ) +
+  labs(
+    title = "Operações por Faixa de Ticket Médio",
+    x = "Faixa de Ticket Médio",
+    y = "Quantidade de Operações"
+  )
+```
+
+Olhando para o ticket médio da carteira, observa-se que a grande massa das operações se concentra em até R\$ 10 mil. Em contrapartida, existem 120 operações cujos valores são determinantes para a carteira, devendo ser acompanhadas de perto e ter seus riscos rigorosamente avaliados no momento da efetivação das emissões, zelando sempre pela saúde e rentabilidade da carteira.
